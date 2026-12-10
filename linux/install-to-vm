@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""install-to-vm: put the office-vm-check server into the Windows VM and start it.
+
+Uses the qemu guest agent (no SSH or password). Safe to run again: it updates the program files,
+keeps the venv and the token, and restarts the server.
+
+    install-to-vm --vm NAME [--ip ADDRESS] [--out DIR] [--busy-programs A,B] [--shutdown]
+
+The options are saved in ~/.config/office-vm-check/config.ini, so later runs need none of them.
+
+In the VM: C:\\office-check\\{app,venv,jobs,logs,token.txt}; scheduled task Office_Check_Server
+(at log-on of the desktop user, in the desktop session, not elevated); firewall rule for TCP 8766
+from the local subnet only. On Linux: the token in ~/.config/office-vm-check/token (mode 600).
+"""
+import argparse
+import os
+import secrets
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(os.path.realpath(__file__)).parent
+sys.path.insert(0, str(HERE))
+import office_vm  # noqa: E402
+
+WIN = HERE.parent / 'windows'
+ROOT = r'C:\office-check'
+
+
+def run(step, script, wait_s=600):
+    code, out, err = office_vm.ps(script, wait_s)
+    if code != 0:
+        raise SystemExit(f'[{step}] failed (exit {code}):\n{out}\n{err}')
+    return out.strip()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument('--vm', help='libvirt name of the Windows VM (`virsh list --all`)')
+    ap.add_argument('--connect', help='libvirt URI (default qemu:///system)')
+    ap.add_argument('--ip', help="the VM's address, if libvirt cannot tell it")
+    ap.add_argument('--out', help='where office-check puts its results (default ~/office-check-results)')
+    ap.add_argument('--busy-programs', metavar='A,B',
+                    help='Windows programs that mean someone works in the VM (process names, e.g. LabVIEW)')
+    ap.add_argument('--shutdown', action='store_true', help='shut the VM down when done')
+    a = ap.parse_args()
+
+    given = {'vm__name': a.vm, 'vm__connect': a.connect, 'vm__ip': a.ip, 'output__dir': a.out,
+             'vm__busy_programs': a.busy_programs}
+    given = {k: v for k, v in given.items() if v is not None}
+    if given:
+        office_vm.save_settings(**given)
+        print(f'settings saved in {office_vm.CONFIG_FILE}')
+        # pick the new settings up in this run too
+        office_vm.VM = a.vm or office_vm.VM
+        office_vm.CONN = a.connect or office_vm.CONN
+        office_vm.FIXED_IP = a.ip or office_vm.FIXED_IP
+    if not office_vm.VM:
+        raise SystemExit('which VM? run install-to-vm --vm NAME  (`virsh list --all` shows the names)')
+
+    started = office_vm.start_and_wait(need_server=False)
+    print('[1/7] guest agent answers')
+
+    user = run('desktop user', r"""
+for ($i = 0; $i -lt 90; $i++) { if (Get-Process explorer -ErrorAction SilentlyContinue) { break }; Start-Sleep 1 }
+$p = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1
+if (-not $p) { throw 'nobody is logged on to the desktop' }
+(Invoke-CimMethod -InputObject $p -MethodName GetOwner).User
+""")
+    print(f'[2/7] desktop user: {user}')
+
+    run('folders', rf"""
+foreach ($d in 'app','jobs','logs') {{ New-Item -ItemType Directory -Force -Path "{ROOT}\$d" | Out-Null }}
+icacls '{ROOT}' /grant '{user}:(OI)(CI)M' /T /Q | Out-Null
+""")
+    for name in ('office_check_server.py', 'start-office-check.ps1', 'requirements.txt'):
+        office_vm.write_file(rf'{ROOT}\app\{name}', (WIN / name).read_bytes())
+    print(r'[3/7] program files copied to C:\office-check\app')
+
+    token_file = office_vm.TOKEN_FILE
+    if not token_file.exists():
+        token_file.parent.mkdir(parents=True, exist_ok=True)
+        token_file.write_text(secrets.token_urlsafe(32) + '\n')
+    os.chmod(token_file, 0o600)
+    office_vm.write_file(rf'{ROOT}\token.txt', token_file.read_bytes())
+    run('token', rf"""
+icacls '{ROOT}\token.txt' /inheritance:r /grant:r '{user}:R' 'SYSTEM:F' 'Administrators:F' /Q | Out-Null
+""")
+    print(f'[4/7] token in place (Linux copy: {token_file})')
+
+    out = run('python', rf"""
+$venv = '{ROOT}\venv'
+if (-not (Test-Path "$venv\Scripts\python.exe")) {{
+  $py = $null
+  foreach ($c in @('py -3.12', 'py -3')) {{
+    try {{ $py = (& cmd /c "$c -c ""import sys;print(sys.executable)"" 2>nul").Trim() }} catch {{}}
+    if ($py -and (Test-Path $py)) {{ break }}
+  }}
+  if (-not $py) {{
+    $py = Get-ChildItem 'C:\Program Files\Python3*\python.exe','C:\Python3*\python.exe' -ErrorAction SilentlyContinue |
+          Select-Object -First 1 -ExpandProperty FullName
+  }}
+  if (-not $py) {{ throw 'no Python 3 found in the VM' }}
+  & $py -m venv $venv
+}}
+& "$venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r '{ROOT}\app\requirements.txt' 2>&1 | Out-String
+& "$venv\Scripts\python.exe" -c "import sys, win32com.client, PIL; print(sys.version.split()[0], 'pywin32 ok, Pillow', PIL.__version__)"
+icacls '{ROOT}\venv' /grant '{user}:(OI)(CI)RX' /T /Q | Out-Null
+""", wait_s=900)
+    print(f'[5/7] venv ready: {out.splitlines()[-1] if out else "?"}')
+
+    run('firewall and task', rf"""
+$rule = 'Office VM Check (TCP {office_vm.PORT})'
+if (-not (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)) {{
+  New-NetFirewallRule -DisplayName $rule -Direction Inbound -Protocol TCP -LocalPort {office_vm.PORT} `
+    -RemoteAddress LocalSubnet -Action Allow -Profile Any | Out-Null
+}}
+$a = New-ScheduledTaskAction -Execute 'powershell.exe' `
+  -Argument '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File {ROOT}\app\start-office-check.ps1'
+$t = New-ScheduledTaskTrigger -AtLogOn -User '{user}'
+$p = New-ScheduledTaskPrincipal -UserId '{user}' -LogonType Interactive -RunLevel Limited
+$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 `
+  -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries `
+  -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName 'Office_Check_Server' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null
+""")
+    print('[6/7] firewall rule and scheduled task Office_Check_Server set')
+
+    run('restart', r"""
+Stop-ScheduledTask -TaskName 'Office_Check_Server' -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -match 'office_check_server' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+for ($i = 0; $i -lt 20; $i++) { if ((Get-ScheduledTask -TaskName 'Office_Check_Server').State -eq 'Ready') { break }; Start-Sleep -Milliseconds 500 }
+Start-ScheduledTask -TaskName 'Office_Check_Server'
+""")
+    for _ in range(40):
+        try:
+            h = office_vm.health()
+            print(f'[7/7] server answers at http://{office_vm.ip()}:{office_vm.PORT}/health: {h}')
+            break
+        except Exception:
+            time.sleep(1)
+    else:
+        log = run('log', rf"Get-Content '{ROOT}\logs\server.log' -Tail 30 -ErrorAction SilentlyContinue")
+        raise SystemExit(f'[7/7] server did not answer. Last log lines:\n{log}')
+
+    if a.shutdown:
+        office_vm.shutdown_and_wait()
+
+
+if __name__ == '__main__':
+    main()

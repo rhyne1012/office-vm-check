@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""office-check: open Word / PowerPoint / Excel files in real Microsoft Office (Windows VM) and
+report what Office sees: errors and dialogs, field and formula errors, text overflowing its box,
+fonts, and the pages as Office lays them out (PDF and PNG).
+
+    office-check FILE [FILE ...] [-o DIR] [--update-fields] [--no-png] [--keep-vm-on]
+
+Output per file: DIR/<time>_<name>/ with report.json, summary.txt, output.pdf,
+pages/page-N.png (Word, Excel) or slides/slide_NNN.png (PowerPoint), dialog_N.png if Office
+showed a dialog, pdf_fonts.txt (the fonts Office really used).
+Exit code: 0 no problems, 1 problems found, 2 could not check.
+The original file is only read, never changed.
+
+The VM: used as it is if it is running (never restarted, never shut down). If it is off,
+office-check boots it and shuts it down afterwards, unless by then someone has its screen open,
+a program listed in busy_programs runs in it, or another office-check is waiting (the last one
+shuts it down).
+
+Settings: ~/.config/office-vm-check/config.ini (see config.example.ini).
+"""
+import argparse
+import datetime as dt
+import fcntl
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(os.path.realpath(__file__)).parent))
+import office_vm  # noqa: E402
+
+DEFAULT_OUT = office_vm.OUT_DIR
+STATE_DIR = Path.home() / '.cache' / 'office-vm-check'
+LOCK_FILE = STATE_DIR / 'lock'               # one check at a time, across sessions
+CLIENTS_DIR = STATE_DIR / 'clients'          # one file per running office-check (its PID)
+OWNER_FILE = STATE_DIR / 'booted-by-office-check'  # libvirt domain id of the boot we started
+SUPPORTED = {'.docx', '.docm', '.doc', '.dotx', '.rtf', '.pptx', '.pptm', '.ppt', '.ppsx', '.potx',
+             '.xlsx', '.xlsm', '.xls', '.xltx', '.csv'}
+
+
+def say(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def post(path, opts):
+    token = office_vm.TOKEN_FILE.read_text().strip()
+    q = urllib.parse.urlencode({'name': path.name, 'update_fields': '1' if opts.update_fields else '0',
+                                'png': '0' if opts.no_png else '1'})
+    req = urllib.request.Request(f'http://{office_vm.ip()}:{office_vm.PORT}/check?{q}',
+                                 data=path.read_bytes(), method='POST',
+                                 headers={'Authorization': f'Bearer {token}',
+                                          'Content-Type': 'application/octet-stream'})
+    with urllib.request.urlopen(req, timeout=900) as r:
+        return r.read()
+
+
+def pdf_fonts(pdf):
+    """Fonts in the PDF Office wrote: what it really used (subset prefix removed)."""
+    if not shutil.which('pdffonts'):
+        return None, ''
+    out = subprocess.run(['pdffonts', str(pdf)], capture_output=True, text=True).stdout
+    names = []
+    for line in out.splitlines()[2:]:
+        if line.strip():
+            name = re.sub(r'^[A-Z]{6}\+', '', line.split()[0])
+            if name not in names:
+                names.append(name)
+    return names, out
+
+
+def render_pages(pdf, out_dir, dpi=80):
+    if not shutil.which('pdftoppm'):
+        return 0
+    out_dir.mkdir(exist_ok=True)
+    subprocess.run(['pdftoppm', '-r', str(dpi), '-png', str(pdf), str(out_dir / 'page')], check=True)
+    return len(list(out_dir.glob('page-*.png')))
+
+
+def check_one(path, opts):
+    stamp = dt.datetime.now().strftime('%Y%m%d_%H%M%S')
+    out = (opts.out or DEFAULT_OUT) / f'{stamp}_{path.stem[:60]}'
+    out.mkdir(parents=True, exist_ok=True)
+    say(f'checking {path.name} ...')
+    data = post(path, opts)
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        z.extractall(out)
+    report = json.loads((out / 'report.json').read_text(encoding='utf-8'))
+    report['source_path'] = str(path)
+    pdf = out / 'output.pdf'
+    if pdf.exists():
+        names, raw = pdf_fonts(pdf)
+        if names is not None:
+            (out / 'pdf_fonts.txt').write_text(raw)
+            report['fonts_in_pdf'] = names
+        if report.get('app') in ('word', 'excel') and not opts.no_png:
+            report['page_pngs'] = render_pages(pdf, out / 'pages')
+    (out / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+    summary = make_summary(report, out)
+    (out / 'summary.txt').write_text(summary, encoding='utf-8')
+    print(summary, flush=True)
+    return report
+
+
+def make_summary(r, out):
+    lines = [f"== {r['file']}  ({r.get('app')}, Office {r.get('office_version', '?')}, {r.get('seconds')} s)"]
+    if r.get('opened'):
+        bits = []
+        for k in ('pages', 'slides'):
+            if k in r:
+                bits.append(f'{r[k]} {k}')
+        if 'sheets' in r:
+            bits.append(f"{len(r['sheets'])} sheets")
+        if r.get('fields_updated'):
+            bits.append('fields updated before the check')
+        lines.append('opened in Office: yes' + (f" ({', '.join(bits)})" if bits else ''))
+    else:
+        lines.append('opened in Office: NO')
+    problems = r.get('problems') or []
+    if problems:
+        lines.append(f'problems ({len(problems)}):')
+        lines.extend(f'  - {p}' for p in problems)
+    else:
+        lines.append('problems: none found')
+    for n in r.get('notes') or []:
+        lines.append(f'note: {n}')
+    if r.get('fonts_in_pdf'):
+        lines.append('fonts Office used (from the PDF): ' + ', '.join(r['fonts_in_pdf']))
+    lines.append(f'output: {out}')
+    if r.get('pdf'):
+        lines.append(f'  output.pdf  (laid out by Office)')
+    if r.get('slide_pngs'):
+        lines.append(f"  {r['slide_pngs']}  (rendered by PowerPoint)")
+    if r.get('page_pngs'):
+        lines.append(f"  pages/ ({r['page_pngs']} PNG from the PDF)")
+    for d in r.get('dialogs') or []:
+        if d.get('picture'):
+            lines.append(f"  {d['picture']}  (the dialog Office showed)")
+    return '\n'.join(lines) + '\n'
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    ap.add_argument('files', nargs='+', type=Path)
+    ap.add_argument('-o', '--out', type=Path, help=f'output folder (default {DEFAULT_OUT})')
+    ap.add_argument('--update-fields', action='store_true',
+                    help='Word: update fields and tables of contents first (like pressing F9)')
+    ap.add_argument('--no-png', action='store_true', help='PDF only, no page pictures')
+    ap.add_argument('--keep-vm-on', action='store_true',
+                    help='leave the VM running even if office-check booted it')
+    opts = ap.parse_args()
+
+    files = []
+    for f in opts.files:
+        f = f.expanduser().resolve()
+        if not f.is_file():
+            say(f'not a file: {f}')
+            return 2
+        if f.suffix.lower() not in SUPPORTED:
+            say(f'not a Word/PowerPoint/Excel file: {f}')
+            return 2
+        files.append(f)
+    if not office_vm.TOKEN_FILE.exists():
+        say(f'no token at {office_vm.TOKEN_FILE}; run install-to-vm first')
+        return 2
+
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CLIENTS_DIR.mkdir(parents=True, exist_ok=True)
+    me = CLIENTS_DIR / str(os.getpid())
+    me.touch()  # tells a finishing office-check that this one still needs the VM
+    try:
+        return run_locked(files, opts)
+    finally:
+        me.unlink(missing_ok=True)
+
+
+def other_clients():
+    n = 0
+    for p in CLIENTS_DIR.iterdir():
+        try:
+            pid = int(p.name)
+        except ValueError:
+            continue
+        if pid == os.getpid():
+            continue
+        try:
+            os.kill(pid, 0)
+            n += 1
+        except ProcessLookupError:
+            p.unlink(missing_ok=True)  # left over from a crash
+        except PermissionError:
+            n += 1
+    return n
+
+
+def owned_by_us():
+    """The VM counts as office-check's only if an office-check booted it in this very boot."""
+    try:
+        return OWNER_FILE.read_text().strip() == office_vm.domid() != ''
+    except OSError:
+        return False
+
+
+def finish(opts):
+    """Shut the VM down only if office-check booted it and nobody else is using it now."""
+    if not owned_by_us():
+        return
+    if opts.keep_vm_on:
+        OWNER_FILE.unlink(missing_ok=True)
+        say('leaving the VM on (--keep-vm-on); it is no longer office-check\'s to shut down')
+        return
+    if office_vm.viewer_connected():
+        OWNER_FILE.unlink(missing_ok=True)
+        say('leaving the VM on: someone has its screen open; it is theirs now')
+        return
+    busy = office_vm.busy_program_running()
+    if busy:
+        OWNER_FILE.unlink(missing_ok=True)
+        say(f'leaving the VM on: {busy} is running in it; it is theirs now')
+        return
+    if other_clients():
+        say('leaving the VM on: another office-check is waiting and will shut it down after')
+        return
+    office_vm.shutdown_and_wait(say=say)
+    OWNER_FILE.unlink(missing_ok=True)
+
+
+def run_locked(files, opts):
+    with open(LOCK_FILE, 'w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say('another office-check is running; waiting for it ...')
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        worst = 0
+        try:
+            if office_vm.start_and_wait(say=say):
+                OWNER_FILE.write_text(office_vm.domid() + '\n')
+            for f in files:
+                try:
+                    r = check_one(f, opts)
+                    worst = max(worst, 0 if r.get('ok') else 1)
+                except urllib.error.HTTPError as exc:
+                    say(f'{f.name}: server said {exc.code}: {exc.read().decode("utf-8", "replace")[:300]}')
+                    worst = 2
+                except Exception as exc:
+                    say(f'{f.name}: could not check: {exc}')
+                    worst = 2
+        except Exception as exc:
+            say(f'could not reach the Office VM: {exc}')
+            worst = 2
+        finally:
+            try:
+                finish(opts)
+            except Exception as exc:
+                say(f'warning: could not decide whether to shut the VM down: {exc}')
+    return worst
+
+
+if __name__ == '__main__':
+    sys.exit(main())
