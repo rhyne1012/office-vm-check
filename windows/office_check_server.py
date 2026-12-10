@@ -144,17 +144,7 @@ class DialogWatch(threading.Thread):
         self.stop_event = threading.Event()
         self.deadline = time.time() + JOB_TIMEOUT_S
         self.killed = False
-        self.shared = False
-
-    def use_existing_instance(self):
-        """The check runs in an Office the person already had open (PowerPoint allows only one).
-
-        Then dialogs are recorded but left open, and windows that were already there are ignored:
-        they may be the person's own.
-        """
-        self.shared = True
-        for hwnd in top_windows_of(pids_of(self.exe)):
-            self.seen.add(hwnd)
+        self.timeout_pictures = []
 
     def run(self):
         while not self.stop_event.wait(0.4):
@@ -162,19 +152,18 @@ class DialogWatch(threading.Thread):
                 current = pids_of(self.exe)
                 # Only the Office process this job started; someone else's Word is not ours to touch.
                 self.app_pids = (current - self.pids_before) or self.app_pids
-                watch = self.app_pids | (current & self.pids_before if self.shared else set())
-                for hwnd in top_windows_of(watch):
+                for hwnd in top_windows_of(self.app_pids):
                     cls = win32gui.GetClassName(hwnd)
                     if cls in MAIN_WINDOW_CLASSES or hwnd in self.seen:
                         continue
                     self.seen.add(hwnd)
-                    self._record_and_close(hwnd, cls, close=not self.shared)
+                    self._record_and_close(hwnd, cls)
                 if time.time() > self.deadline and not self.killed:
                     self._timeout()
             except Exception as exc:
                 log(f'dialog watch error: {exc}')
 
-    def _record_and_close(self, hwnd, cls, close=True):
+    def _record_and_close(self, hwnd, cls):
         time.sleep(0.6)  # let the dialog finish drawing
         title = win32gui.GetWindowText(hwnd)
         texts = child_texts(hwnd)
@@ -188,9 +177,6 @@ class DialogWatch(threading.Thread):
         entry = {'title': title, 'class': cls, 'texts': texts, 'picture': picture, 'closed': False}
         self.dialogs.append(entry)
         log(f'dialog: {title!r} {cls} {texts[:6]}')
-        if not close:
-            entry['note'] = 'left open: this Office was already open in the VM and may be in use'
-            return
         try:
             win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
             for _ in range(10):
@@ -213,9 +199,18 @@ class DialogWatch(threading.Thread):
             entry['closed'] = not win32gui.IsWindow(hwnd)
 
     def _timeout(self):
-        """The job ran too long: picture the screen, then end only the Office instance we started."""
+        """The job ran too long: picture its Office windows (not the whole desktop, which may show
+        someone else's work), then end only the Office instance we started."""
         self.killed = True
-        grab(self.job_dir / 'timeout_screen.png')
+        for hwnd in top_windows_of(self.app_pids):
+            try:
+                rect = win32gui.GetWindowRect(hwnd)
+            except pywintypes.error:
+                continue
+            if rect[2] - rect[0] > 20 and rect[3] - rect[1] > 20:
+                name = grab(self.job_dir / f'timeout_window_{len(self.timeout_pictures) + 1}.png', rect)
+                if name:
+                    self.timeout_pictures.append(name)
         for pid in self.app_pids - self.pids_before:
             try:
                 h = win32api.OpenProcess(win32con.PROCESS_TERMINATE, False, pid)
@@ -389,15 +384,8 @@ def check_word(path, job_dir, opts, r):
 
 
 def check_powerpoint(path, job_dir, opts, r):
-    watch = opts['watch']
     app = win32com.client.DispatchEx('PowerPoint.Application')
-    user_had_open = 0
     try:
-        if not pids_of(APP_EXE['powerpoint']) - watch.pids_before:
-            watch.use_existing_instance()
-            r.setdefault('notes', []).append(
-                'PowerPoint was already open in the VM; the check ran in it and left its windows alone')
-        user_had_open = app.Presentations.Count
         app.DisplayAlerts = 1  # ppAlertsNone
         try:
             app.AutomationSecurity = 3
@@ -464,8 +452,8 @@ def check_powerpoint(path, job_dir, opts, r):
             r['slide_pngs'] = f'slides/ ({pres.Slides.Count} files, {width}x{height})'
         pres.Close()
     finally:
-        try:  # never close a PowerPoint someone already had open, even with nothing in it
-            if not watch.shared and app.Presentations.Count == 0 and user_had_open == 0:
+        try:  # someone may have opened a presentation in it meanwhile
+            if app.Presentations.Count == 0:
                 app.Quit()
         except pywintypes.com_error:
             pass
@@ -595,6 +583,8 @@ def run_job(src, job_dir, opts):
     report['seconds'] = round(time.time() - t0, 1)
     report['dialogs'] = watch.dialogs
     report['timed_out'] = watch.killed
+    if watch.timeout_pictures:
+        report['timeout_pictures'] = watch.timeout_pictures
     report['problems'] = summarize(report)
     report['ok'] = not report['problems']
     return report
@@ -613,7 +603,8 @@ def summarize(r):
     elif r.get('error'):
         p.append(f"Office could not finish: {first_line(r['error'])}")
     if r.get('timed_out'):
-        p.append('Office stopped responding; it was ended after the time limit (see timeout_screen.png)')
+        seen = ', '.join(r.get('timeout_pictures', [])) or 'no window to picture'
+        p.append(f'Office stopped responding; it was ended after the time limit ({seen})')
     for d in r.get('dialogs', []):
         words = ' / '.join(d['texts'][:4]) or '(text not readable; see picture)'
         p.append(f"Office showed a dialog \"{d['title']}\": {words}")
@@ -710,6 +701,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(503, {'error': 'busy with another file for 10 minutes'})
         try:
             clean_old_jobs(root)
+            if app_kind(name) == 'powerpoint' and pids_of(APP_EXE['powerpoint']):
+                # PowerPoint allows one instance, so the check would run inside the open one, whose
+                # dialogs may be someone's work and are not ours to close; one could block every later check.
+                shutil.rmtree(job_dir, ignore_errors=True)
+                return self._json(409, {'error': 'PowerPoint is already open in the VM; '
+                                                 'close it there and check again'})
             log(f'job {job_dir.name}: {name} ({length} bytes) {opts}')
             report = run_job(src, job_dir, opts)
             report['job'] = job_dir.name

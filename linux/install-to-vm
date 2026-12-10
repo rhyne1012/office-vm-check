@@ -100,11 +100,14 @@ if (-not (Test-Path "$venv\Scripts\python.exe")) {{
     $py = Get-ChildItem 'C:\Program Files\Python3*\python.exe','C:\Python3*\python.exe' -ErrorAction SilentlyContinue |
           Select-Object -First 1 -ExpandProperty FullName
   }}
-  if (-not $py) {{ throw 'no Python 3 found in the VM' }}
+  if (-not $py) {{ throw 'no Python 3 found in the VM (install it for all users)' }}
   & $py -m venv $venv
+  if ($LASTEXITCODE) {{ Remove-Item $venv -Recurse -Force -ErrorAction SilentlyContinue; throw "python -m venv failed ($py)" }}
 }}
-& "$venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r '{ROOT}\app\requirements.txt' 2>&1 | Out-String
+$pip = & "$venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r '{ROOT}\app\requirements.txt' 2>&1 | Out-String
+if ($LASTEXITCODE) {{ throw "pip install failed (it needs internet, and Python 3.11 or newer for Pillow):`n$pip" }}
 & "$venv\Scripts\python.exe" -c "import sys, win32com.client, PIL; print(sys.version.split()[0], 'pywin32 ok, Pillow', PIL.__version__)"
+if ($LASTEXITCODE) {{ throw 'pywin32 or Pillow does not import in the venv' }}
 icacls '{ROOT}\venv' /grant '{user}:(OI)(CI)RX' /T /Q | Out-Null
 """, wait_s=900)
     print(f'[5/7] venv ready: {out.splitlines()[-1] if out else "?"}')

@@ -54,7 +54,9 @@ def virsh(*args, check=True):
     if not VM:
         raise RuntimeError(f'which VM? set [vm] name in {CONFIG_FILE} '
                            f'(or run install-to-vm --vm NAME; `virsh list --all` shows the names)')
-    p = subprocess.run(['virsh', '-c', CONN, *args], capture_output=True, text=True)
+    # LC_ALL=C: the state names and tables are parsed, and virsh translates them on localized systems
+    p = subprocess.run(['virsh', '-c', CONN, *args], capture_output=True, text=True,
+                       env={**os.environ, 'LC_ALL': 'C'})
     if check and p.returncode != 0:
         raise RuntimeError(f'virsh {" ".join(args)} failed: {p.stderr.strip() or p.stdout.strip()}')
     return p.stdout
@@ -155,15 +157,21 @@ def shutdown_and_wait(wait_s=120, say=print):
 # ---------------------------------------------------------------- is someone else using the VM?
 
 def viewer_connected():
-    """True if a SPICE/VNC viewer (virt-manager console, virt-viewer) is showing the VM's screen."""
-    try:
-        disp = virsh('domdisplay', VM, check=False).strip()  # e.g. spice://127.0.0.1:5900
-        port = disp.rsplit(':', 1)[1].strip('/')
-        out = subprocess.run(['ss', '-Htn', 'state', 'established', f'( sport = :{port} )'],
-                             capture_output=True, text=True).stdout
-        return bool(out.strip())
-    except Exception:
-        return True  # cannot tell: assume someone is watching
+    """True if a SPICE/VNC viewer (virt-manager console, virt-viewer) is showing the VM's screen.
+
+    Asks QEMU itself: a local virt-manager gets the display over a socket pair, not over TCP,
+    so counting connections on the display port would miss it.
+    """
+    asked = False
+    for command, clients in (('query-spice', 'channels'), ('query-vnc', 'clients')):
+        try:
+            r = json.loads(virsh('qemu-monitor-command', VM, json.dumps({'execute': command})))['return']
+        except Exception:
+            continue  # e.g. this VM has no SPICE
+        asked = True
+        if r.get('enabled') and r.get(clients):
+            return True
+    return not asked  # cannot tell: assume someone is watching
 
 
 def busy_program_running():

@@ -25,7 +25,8 @@ output: ~/office-check-results/20261210_180613_report
 ## What it reports
 
 Mostly text and numbers that Office itself gives; for the look, the PDF and pictures Office makes.
-A screenshot is taken only when Office shows an unexpected dialog.
+Pictures are taken only of the check's own Office windows: when Office shows an unexpected
+dialog, or when it hangs.
 
 - **Does it open**: Office's error when it refuses the file. Word then tries "Open and Repair" and the
   report says whether that worked (what a person double-clicking would see as "Word found unreadable
@@ -74,8 +75,8 @@ using the VM during a check, the VM is theirs from then on and later checks leav
 `--keep-vm-on` does the same.
 
 Inside the VM, each check starts its own Word or Excel and handles only the dialogs of that
-process. PowerPoint allows one instance: if one is already open, the check uses it, only records
-its dialogs, and does not quit it. Escape is pressed only when the dialog is really in front.
+process. PowerPoint allows one instance: if one is already open, the check does not use it and asks
+you to close it (exit code 2). Escape is pressed only when the dialog is really in front.
 
 Checks from several terminals or agents queue one at a time.
 
@@ -91,7 +92,8 @@ Checks from several terminals or agents queue one at a time.
 - Office automation needs an interactive desktop, so the server runs at log-on of the desktop
   user (scheduled task `Office_Check_Server`, not elevated), not as a service.
 - Files are opened read-only with macros forced off and alerts suppressed. One file at a time.
-- A check that hangs for 240 s gets a screenshot, and only the Office process it started is ended.
+- A check that hangs for 240 s gets pictures of its Office windows, and only the Office process it
+  started is ended.
 - Job folders in the VM (`C:\office-check\jobs`) are kept 7 days.
 
 ## Requirements
@@ -105,8 +107,9 @@ Windows VM:
 
 - Windows 10 or 11 with the QEMU guest agent running (it comes with the virtio-win guest tools).
 - A desktop user that logs on automatically at boot.
-- Python 3 (tested with 3.12; the `py` launcher or a normal install). The installer adds `pywin32`
-  and `Pillow` in its own venv.
+- Python 3.11 or newer, installed for all users (in the Python installer: Customize installation →
+  Install Python for all users; `install-to-vm` runs as SYSTEM and does not find a per-user Python).
+  Tested with 3.12. The installer adds `pywin32` and `Pillow` in its own venv (needs internet).
 - Microsoft Office desktop apps, installed and activated (tested with Microsoft 365 Apps 16.0).
 - Reachable from the host (libvirt's default NAT network is fine).
 
@@ -117,8 +120,10 @@ You need your own licences for Windows and Office. This project is not affiliate
 ```bash
 git clone <this repo> && cd office-vm-check
 linux/install-to-vm --vm YOUR_VM_NAME          # `virsh list --all` shows the names
-ln -s "$PWD/linux/office-check" ~/.local/bin/office-check
+mkdir -p ~/.local/bin && ln -s "$PWD/linux/office-check" ~/.local/bin/office-check
 ```
+
+If `~/.local/bin` is not on your `PATH`, run `linux/office-check` by its path instead.
 
 `install-to-vm` works through the guest agent (no SSH, no password). Run it again any time to update
 the server; it keeps the venv and the token. It sets up:

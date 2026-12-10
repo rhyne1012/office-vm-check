@@ -22,7 +22,7 @@ output: ~/office-check-results/20261210_180613_report
 
 ## 會回報什麼
 
-主要是 Office 自己給的文字和數字；看排版用 Office 自己轉出的 PDF 和圖片。只有 Office 跳出意外的對話框時才截圖。
+主要是 Office 自己給的文字和數字；看排版用 Office 自己轉出的 PDF 和圖片。只截這次檢查自己的 Office 視窗：Office 跳出意外的對話框，或卡住沒反應時。
 
 - **打得開嗎**：Office 拒開時的錯誤訊息。Word 拒開時會再試「開啟並修復」，回報修不修得好。
 - **對話框**：Office 跳出的視窗，記下標題、文字和截圖，然後按取消。
@@ -49,7 +49,7 @@ output: ~/office-check-results/20261210_180613_report
 
 「沒人用」是指檢查完的那一刻：沒有人開著 VM 的畫面（virt-manager 主控台、virt-viewer）；`busy_programs` 裡列的程式都沒在跑；沒有其他 `office-check` 在排隊（最後一個負責關機，所以連續檢查只開一次機）。檢查途中有人開始用 VM，VM 就交給那個人，之後的檢查也不會關它。`--keep-vm-on` 也一樣。
 
-在 VM 裡，每次檢查開自己的 Word／Excel，只處理這個程式的對話框。PowerPoint 只能開一個：如果已經開著，檢查會借用它，只記錄對話框、不關它。只有對話框確定在最前面時才按 Esc。
+在 VM 裡，每次檢查開自己的 Word／Excel，只處理這個程式的對話框。PowerPoint 只能開一個：如果已經開著，檢查不會用它，會請你先關掉（結束代碼 2）。只有對話框確定在最前面時才按 Esc。
 
 好幾個終端機或 AI 同時要檢查時，會排隊一個一個來。
 
@@ -64,7 +64,7 @@ output: ~/office-check-results/20261210_180613_report
 
 - 叫 Office 需要已登入的桌面，所以伺服器由排程工作 `Office_Check_Server` 在桌面使用者登入時啟動（一般權限），不是背景服務。
 - 檔案以唯讀、強制關閉巨集、不跳警告的方式開啟；一次一個檔。
-- 超過 240 秒沒反應時截下畫面，只結束這次開的 Office 程序。
+- 超過 240 秒沒反應時截下這次的 Office 視窗，只結束這次開的 Office 程序。
 - VM 裡的工作資料夾 `C:\office-check\jobs` 只留 7 天。
 
 ## 需求
@@ -73,7 +73,7 @@ output: ~/office-check-results/20261210_180613_report
 - **Windows VM**：
   - Windows 10 或 11，裝好 QEMU guest agent（virtio-win guest tools 裡有）。
   - 開機自動登入桌面。
-  - Python 3（測試用 3.12）。安裝程式會另建 venv，裝 `pywin32`、`Pillow`。
+  - Python 3.11 以上，安裝給所有使用者（Python 安裝程式裡選 Customize installation → Install Python for all users；`install-to-vm` 以 SYSTEM 身分執行，找不到只裝給單一使用者的 Python）。測試用 3.12。安裝程式會另建 venv，裝 `pywin32`、`Pillow`（需要網路）。
   - Microsoft Office 桌面版，已安裝並啟用（測試用 Microsoft 365 Apps 16.0）。
   - 主機連得到 VM（libvirt 預設的 NAT 網路就可以）。
 
@@ -84,8 +84,10 @@ Windows 和 Office 的授權要自己準備。本專案與 Microsoft 無關。
 ```bash
 git clone <這個 repo> && cd office-vm-check
 linux/install-to-vm --vm 你的VM名稱            # 名稱用 `virsh list --all` 查
-ln -s "$PWD/linux/office-check" ~/.local/bin/office-check
+mkdir -p ~/.local/bin && ln -s "$PWD/linux/office-check" ~/.local/bin/office-check
 ```
+
+如果 `~/.local/bin` 不在 `PATH` 裡，就直接用路徑執行 `linux/office-check`。
 
 `install-to-vm` 透過 guest agent 操作 VM，不需要 SSH 或密碼；可以重複執行來更新伺服器，venv 和 Token 會保留。它會設定：
 
