@@ -32,7 +32,9 @@ output: ~/office-check-results/20261210_180613_report
 - **Excel**：每個工作表的範圍；公式錯誤（`#DIV/0!`、`#NAME?`、`#REF!` 等）。
 - **字型**：檔案要求但 Windows 沒有的字型，以及 Office 實際用到的字型（從 PDF 讀出，被換掉的看得出來）。
 
-看不到的：影片能不能播、動畫、需要人判斷的版面美醜（請看 PNG）。
+加上 `--slideshow`，PowerPoint 會實際放映，逐一看有影片或聲音的投影片，什麼都不按：在 2 秒、5 秒、最長影片長度再加 3 秒時，回報每支影片的狀態和播放位置（會不會自己開始、會不會重複），並擷取螢幕畫面（`slideshow/slide_NNN_T.Ts.png`；應該同步的影片，從畫面看是否同步）。
+
+看不到的：其他動畫、需要人判斷的版面美醜（請看 PNG）。
 
 每個檔一個資料夾：`summary.txt`（簡短結論，也會印在螢幕上）、`report.json`（全部結果）、`output.pdf`（Office 排版的 PDF）、`slides/slide_NNN.png`（PowerPoint 畫的每張投影片）、`pages/page-N.png`（Word／Excel 每一頁）、`dialog_N.png`（Office 跳出的對話框）、`pdf_fonts.txt`（Office 用到的字型）。
 

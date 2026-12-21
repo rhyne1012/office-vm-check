@@ -41,7 +41,12 @@ dialog, or when it hangs.
 - **Fonts**: fonts the file asks for that Windows does not have, and the fonts Office really used
   (read from the PDF, so a substituted font shows).
 
-Not covered: whether a video plays, animations, and taste in layout (look at the PNGs).
+With `--slideshow`, PowerPoint also runs the slide show and watches every slide that has audio or
+video, clicking nothing: after 2 s, 5 s and 3 s past the longest clip's length it reports each clip's
+state and position (so: does it start by itself, does it repeat) and takes a picture of the screen
+(`slideshow/slide_NNN_T.Ts.png`; clips that should run in step show it there).
+
+Not covered: other animations, and taste in layout (look at the PNGs).
 
 Output, one folder per file:
 
@@ -57,7 +62,8 @@ Output, one folder per file:
 
 Exit code: `0` no problems, `1` problems found (see the summary), `2` could not check (VM or
 connection). Options: `--update-fields` (Word: update fields and tables of contents first, like F9),
-`--no-png` (PDF only), `-o DIR`, `--keep-vm-on`.
+`--no-png` (PDF only), `--slideshow` (PowerPoint: watch the clips in the slide show), `-o DIR`,
+`--keep-vm-on`.
 
 ## The VM is shared, so office-check is careful with it
 

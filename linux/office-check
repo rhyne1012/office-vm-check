@@ -53,7 +53,8 @@ def say(msg):
 def post(path, opts):
     token = office_vm.TOKEN_FILE.read_text().strip()
     q = urllib.parse.urlencode({'name': path.name, 'update_fields': '1' if opts.update_fields else '0',
-                                'png': '0' if opts.no_png else '1'})
+                                'png': '0' if opts.no_png else '1',
+                                'slideshow': '1' if opts.slideshow else '0'})
     req = urllib.request.Request(f'http://{office_vm.ip()}:{office_vm.PORT}/check?{q}',
                                  data=path.read_bytes(), method='POST',
                                  headers={'Authorization': f'Bearer {token}',
@@ -140,6 +141,16 @@ def make_summary(r, out):
         lines.append(f"  {r['slide_pngs']}  (rendered by PowerPoint)")
     if r.get('page_pngs'):
         lines.append(f"  pages/ ({r['page_pngs']} PNG from the PDF)")
+    show = r.get('slideshow')
+    if show and show.get('error'):
+        lines.append(f"slide show: could not run ({show['error']})")
+    for s in (show or {}).get('slides', []):
+        lines.append(f"slide show, slide {s['slide']} (longest clip {s['longest_clip_s']} s; nothing clicked):")
+        for m in s['samples']:
+            clips = ', '.join(f"{c['shape']} {c.get('state', c.get('error'))}"
+                              + (f" at {c['position_ms'] / 1000:.1f} s" if 'position_ms' in c else '')
+                              for c in m['clips'])
+            lines.append(f"  after {m['at_s']:.1f} s: {clips}" + (f"  [{m['picture']}]" if m.get('picture') else ''))
     for d in r.get('dialogs') or []:
         if d.get('picture'):
             lines.append(f"  {d['picture']}  (the dialog Office showed)")
@@ -154,6 +165,9 @@ def main():
     ap.add_argument('--update-fields', action='store_true',
                     help='Word: update fields and tables of contents first (like pressing F9)')
     ap.add_argument('--no-png', action='store_true', help='PDF only, no page pictures')
+    ap.add_argument('--slideshow', action='store_true',
+                    help='PowerPoint: run the slide show and watch each slide with audio or video '
+                         '(what starts by itself, where each clip is, a picture of the screen)')
     ap.add_argument('--keep-vm-on', action='store_true',
                     help='leave the VM running even if office-check booted it')
     opts = ap.parse_args()
