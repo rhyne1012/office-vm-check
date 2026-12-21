@@ -450,7 +450,17 @@ def check_powerpoint(path, job_dir, opts, r):
             for slide in pres.Slides:
                 slide.Export(str(sdir / f'slide_{slide.SlideIndex:03d}.png'), 'PNG', width, height)
             r['slide_pngs'] = f'slides/ ({pres.Slides.Count} files, {width}x{height})'
-        pres.Close()
+        if opts.get('slideshow') and media:
+            try:
+                r['slideshow'] = slideshow_check(pres, job_dir, media)
+            except pywintypes.com_error as exc:
+                r['slideshow'] = {'error': com_message(exc)}
+            try:  # a presentation opened without a window closes with its slide show
+                pres.Close()
+            except pywintypes.com_error:
+                pass
+        else:
+            pres.Close()
     finally:
         try:  # someone may have opened a presentation in it meanwhile
             if app.Presentations.Count == 0:
@@ -458,6 +468,63 @@ def check_powerpoint(path, job_dir, opts, r):
         except pywintypes.com_error:
             pass
     return r
+
+
+SHOW_STATES = {0: 'playing', 1: 'paused', 2: 'stopped', 3: 'not ready'}
+SHOW_SLIDE_MAX_S = 45  # longest watch of one slide
+
+
+def slideshow_check(pres, job_dir, media):
+    """Run the slide show and watch every slide that has audio or video: nothing is clicked, so
+    what plays is what starts by itself. For each such slide, at 2 s, 5 s and 3 s after its longest
+    clip's length (to see a repeat), each clip's state and position as PowerPoint reports them, and
+    a picture of the screen. The clips are read one after another (at_s to read_s, about half a
+    second each in a VM), so positions read in one sample differ by that even when the clips run
+    in step: whether they are in step shows in the picture."""
+    sdir = job_dir / 'slideshow'
+    sdir.mkdir(exist_ok=True)
+    settings = pres.SlideShowSettings
+    settings.ShowType = 1  # ppShowTypeSpeaker (full screen)
+    settings.AdvanceMode = 1  # ppSlideShowManualAdvance
+    settings.LoopUntilStopped = False
+    win = settings.Run()
+    out = []
+    try:
+        view = win.View
+        for n in sorted({m['slide'] for m in media}):
+            mine = [m for m in media if m['slide'] == n]
+            longest = max([m.get('length_ms') or 0 for m in mine]) / 1000.0
+            times = [2.0, 5.0]
+            if longest:
+                times.append(min(longest + 3.0, SHOW_SLIDE_MAX_S))
+            view.GotoSlide(n)
+            t0 = time.time()
+            ids = {shp.Name: shp.Id for shp in pres.Slides(n).Shapes if shp.Type == 16}
+            samples = []
+            for at in sorted(set(times)):
+                time.sleep(max(0.0, at - (time.time() - t0)))
+                sample = {'at_s': round(time.time() - t0, 2), 'clips': []}
+                for name, sid in ids.items():
+                    clip = {'shape': name}
+                    try:
+                        player = view.Player(sid)
+                        clip['state'] = SHOW_STATES.get(player.State, str(player.State))
+                        clip['position_ms'] = player.CurrentPosition
+                    except pywintypes.com_error as exc:
+                        clip['error'] = com_message(exc)
+                    sample['clips'].append(clip)
+                sample['read_s'] = round(time.time() - t0, 2)
+                sample['picture'] = grab(sdir / f'slide_{n:03d}_{at:04.1f}s.png')
+                if sample['picture']:
+                    sample['picture'] = 'slideshow/' + sample['picture']
+                samples.append(sample)
+            out.append({'slide': n, 'longest_clip_s': round(longest, 1), 'samples': samples})
+    finally:
+        try:
+            win.View.Exit()
+        except pywintypes.com_error:
+            pass
+    return {'slides': out}
 
 
 def check_excel(path, job_dir, opts, r):
@@ -691,7 +758,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(413, {'error': f'file size {length} not in 1..{MAX_UPLOAD}'})
         data = self.rfile.read(length)
         opts = {'update_fields': q.get('update_fields', ['0'])[0] == '1',
-                'png': q.get('png', ['1'])[0] != '0'}
+                'png': q.get('png', ['1'])[0] != '0',
+                'slideshow': q.get('slideshow', ['0'])[0] == '1'}
         root = self.server.jobs_root
         job_dir = root / f'{dt.datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}'
         job_dir.mkdir(parents=True)
